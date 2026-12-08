@@ -20,6 +20,8 @@ targets:
           - "Info.plist"
     settings:
       base:
+        MARKETING_VERSION: "1.2"
+        CURRENT_PROJECT_VERSION: "12"
         INFOPLIST_FILE: Sources/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.opentune.app
         PRODUCT_NAME: OpenTune
