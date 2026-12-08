@@ -62,19 +62,16 @@ actor SearchEngine {
         return all
     }
 
-    /// 把 Audius 的 302 跳转提前解掉，播放器直接打 CDN
-    private func direct(_ url: URL) async -> URL {
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
-        req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
-        req.setValue("OpenTune/1.2 (iOS)", forHTTPHeaderField: "User-Agent")
-        if let (_, resp) = try? await HTTP.session.data(for: req), let final = resp.url {
-            return final
-        }
-        return url
-    }
-
+    /// 快速路径：搜索阶段已经拿到直链的音源不再做任何网络探测，直接交给 AVPlayer。
+    /// AVPlayer 自己会跟随 302，提前 HEAD 一次反而白等 2-3 秒。
     func resolve(_ song: Song) async -> URL? {
         if let cached = directCache[song.uid] { return cached }
+
+        if let directURL = song.streamURL, !song.previewOnly {
+            storeDirect(song.uid, url: directURL)
+            return directURL
+        }
+
         if let running = resolving[song.uid] { return await running.value }
 
         let task = Task<URL?, Never> { [song] in
@@ -87,9 +84,8 @@ actor SearchEngine {
                 if let u = hits.first(where: { $0.streamURL != nil })?.streamURL { target = u }
             }
             guard let t = target else { return nil }
-            let d = await self.direct(t)
-            await self.storeDirect(song.uid, url: d)
-            return d
+            await self.storeDirect(song.uid, url: t)
+            return t
         }
         resolving[song.uid] = task
         let result = await task.value
