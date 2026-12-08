@@ -39,6 +39,16 @@ struct Song: Identifiable, Hashable, Codable, Sendable {
     var subtitle: String {
         album.isEmpty ? artist : artist + " · " + album
     }
+
+    /// 跨源去重键
+    var matchKey: String {
+        (title + "|" + artist).lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "(", with: "")
+            .replacingOccurrences(of: ")", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: ".", with: "")
+    }
 }
 
 struct Playlist: Identifiable, Codable, Hashable, Sendable {

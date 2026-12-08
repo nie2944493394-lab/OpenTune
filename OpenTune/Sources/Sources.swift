@@ -1,90 +1,65 @@
 import Foundation
 
-/// 统一音乐源协议：任何实现都能被搜索聚合器调用
 protocol MusicProvider: Sendable {
     var id: String { get }
     var displayName: String { get }
     var supportsFullTrack: Bool { get }
+    var timeout: Double { get }
     func search(_ keyword: String) async -> [Song]
 }
 
-// MARK: - 1. iTunes / Apple Music 目录（免费，无需 Key）
-/// 返回 30 秒试听片段 + 完整元数据；用于补全封面、歌词对齐与"市面上所有音乐"的元数据覆盖
-struct AppleCatalogProvider: MusicProvider {
-    let id = "apple"
-    let displayName = "Apple 目录(试听)"
-    let supportsFullTrack = false
+extension MusicProvider {
+    var timeout: Double { 4.0 }
+}
 
-    func search(_ keyword: String) async -> [Song] {
-        let country = SourceConfig.shared.storefront
-        let u = "https://itunes.apple.com/search?term=" + HTTP.enc(keyword)
-            + "&media=music&entity=song&limit=30&country=" + country
-        guard let url = HTTP.url(u), let dict = try? await HTTP.dict(url),
-              let rows = dict["results"] as? [[String: Any]] else { return [] }
+/// Audius 发现节点缓存：避免每次搜索都先打一次 api.audius.co 做跳转发现
+actor AudiusHost {
+    static let shared = AudiusHost()
+    private var host: String?
+    private var stamp = Date.distantPast
 
-        return rows.compactMap { r -> Song? in
-            guard let tid = r["trackId"] as? Int else { return nil }
-            let title = (r["trackName"] as? String) ?? "Unknown"
-            let artist = (r["artistName"] as? String) ?? ""
-            let album = (r["collectionName"] as? String) ?? ""
-            let art = (r["artworkUrl100"] as? String)?.replacingOccurrences(of: "100x100bb", with: "600x600bb")
-            let preview = r["previewUrl"] as? String
-            return Song(uid: "apple:" + String(tid),
-                        title: title, artist: artist, album: album,
-                        artwork: art.flatMap { HTTP.url($0) },
-                        streamURL: preview.flatMap { HTTP.url($0) },
-                        duration: (r["trackTimeMillis"] as? Double ?? 0) / 1000,
-                        provider: id,
-                        previewOnly: true)
+    func current() async -> String? {
+        if let h = host, Date().timeIntervalSince(stamp) < 1800 { return h }
+        if let u = URL(string: "https://api.audius.co"),
+           let d = try? await HTTP.dict(u, timeout: 4),
+           let hosts = d["data"] as? [String],
+           let first = hosts.first {
+            host = first
+            stamp = Date()
+            return first
+        }
+        return host
+    }
+}
+
+/// 超时竞速：慢的源直接放弃，不拖住整体
+enum Timeout {
+    static func run<T: Sendable>(_ seconds: Double, fallback: T, _ op: @escaping @Sendable () async -> T) async -> T {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask { await op() }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(0.2, seconds) * 1_000_000_000))
+                return nil
+            }
+            var out = fallback
+            if let first = await group.next(), let value = first { out = value }
+            group.cancelAll()
+            return out
         }
     }
 }
 
-// MARK: - 2. Deezer 公开 API（免费，无需 Key，30s 预览）
-struct DeezerProvider: MusicProvider {
-    let id = "deezer"
-    let displayName = "Deezer 目录(试听)"
-    let supportsFullTrack = false
-
-    func search(_ keyword: String) async -> [Song] {
-        let u = "https://api.deezer.com/search?q=" + HTTP.enc(keyword) + "&limit=30"
-        guard let url = HTTP.url(u), let dict = try? await HTTP.dict(url),
-              let data = dict["data"] as? [[String: Any]] else { return [] }
-
-        return data.compactMap { r -> Song? in
-            guard let sid = r["id"] as? Int else { return nil }
-            let title = (r["title"] as? String) ?? "Unknown"
-            let artist = ((r["artist"] as? [String: Any])?["name"] as? String) ?? ""
-            let album = ((r["album"] as? [String: Any])?["title"] as? String) ?? ""
-            let cover = ((r["album"] as? [String: Any])?["cover_xl"] as? String)
-            return Song(uid: "deezer:" + String(sid),
-                        title: title, artist: artist, album: album,
-                        artwork: cover.flatMap { HTTP.url($0) },
-                        streamURL: (r["preview"] as? String).flatMap { HTTP.url($0) },
-                        duration: r["duration"] as? Double ?? 0,
-                        provider: id,
-                        previewOnly: true)
-        }
-    }
-}
-
-// MARK: - 3. Audius 去中心化流媒体（免费，完整曲目 mp3）
+// MARK: - Audius（完整 mp3，主力音源）
 struct AudiusProvider: MusicProvider {
     let id = "audius"
-    let displayName = "Audius 完整音源"
+    let displayName = "Audius"
     let supportsFullTrack = true
-
-    private static func endpoint() async -> String? {
-        guard let u = HTTP.url("https://api.audius.co"),
-              let d = try? await HTTP.dict(u),
-              let hosts = d["data"] as? [String], let first = hosts.first else { return nil }
-        return first
-    }
+    var timeout: Double { 4.5 }
 
     func search(_ keyword: String) async -> [Song] {
-        guard let h = await AudiusProvider.endpoint() else { return [] }
-        let u = h + "/v1/tracks/search?query=" + HTTP.enc(keyword) + "&app_name=OpenTune&limit=30"
-        guard let url = HTTP.url(u), let d = try? await HTTP.dict(url),
+        guard let h = await AudiusHost.shared.current() else { return [] }
+        let u = h + "/v1/tracks/search?query=" + HTTP.enc(keyword) + "&app_name=OpenTune&limit=25"
+        guard let url = HTTP.url(u), let d = try? await HTTP.dict(url, timeout: 5),
               let rows = d["data"] as? [[String: Any]] else { return [] }
 
         return rows.compactMap { r -> Song? in
@@ -92,97 +67,167 @@ struct AudiusProvider: MusicProvider {
             let title = (r["title"] as? String) ?? "Unknown"
             let artist = ((r["user"] as? [String: Any])?["name"] as? String) ?? ""
             let art = ((r["artwork"] as? [String: Any])?["480x480"] as? String)
-            let stream = h + "/v1/tracks/" + tid + "/stream?app_name=OpenTune"
+                ?? ((r["artwork"] as? [String: Any])?["150x150"] as? String)
             return Song(uid: "audius:" + tid,
                         title: title, artist: artist, album: "",
                         artwork: art.flatMap { HTTP.url($0) },
-                        streamURL: HTTP.url(stream),
-                        duration: r["duration"] as? Double ?? 0,
+                        streamURL: HTTP.url(h + "/v1/tracks/" + tid + "/stream?app_name=OpenTune"),
+                        duration: (r["duration"] as? NSNumber)?.doubleValue ?? 0,
                         provider: id)
         }
     }
 }
 
-// MARK: - 4. Jamendo 独立音乐库（完整曲目，CC 授权）
+// MARK: - Apple 目录（试听 + 封面）
+struct AppleCatalogProvider: MusicProvider {
+    let id = "apple"
+    let displayName = "Apple 目录"
+    let supportsFullTrack = false
+    var timeout: Double { 3.5 }
+
+    func search(_ keyword: String) async -> [Song] {
+        let country = SourceConfig.shared.storefront
+        let u = "https://itunes.apple.com/search?term=" + HTTP.enc(keyword)
+            + "&media=music&entity=song&limit=25&country=" + country
+        guard let url = HTTP.url(u), let d = try? await HTTP.dict(url, timeout: 4),
+              let rows = d["results"] as? [[String: Any]] else { return [] }
+
+        return rows.compactMap { r -> Song? in
+            guard let tid = r["trackId"] as? Int else { return nil }
+            let art = (r["artworkUrl100"] as? String)?.replacingOccurrences(of: "100x100bb", with: "300x300bb")
+            return Song(uid: "apple:" + String(tid),
+                        title: (r["trackName"] as? String) ?? "Unknown",
+                        artist: (r["artistName"] as? String) ?? "",
+                        album: (r["collectionName"] as? String) ?? "",
+                        artwork: art.flatMap { HTTP.url($0) },
+                        streamURL: (r["previewUrl"] as? String).flatMap { HTTP.url($0) },
+                        duration: ((r["trackTimeMillis"] as? NSNumber)?.doubleValue ?? 0) / 1000,
+                        provider: id,
+                        previewOnly: true)
+        }
+    }
+}
+
+// MARK: - Deezer（试听）
+struct DeezerProvider: MusicProvider {
+    let id = "deezer"
+    let displayName = "Deezer"
+    let supportsFullTrack = false
+    var timeout: Double { 3.5 }
+
+    func search(_ keyword: String) async -> [Song] {
+        let u = "https://api.deezer.com/search?q=" + HTTP.enc(keyword) + "&limit=25"
+        guard let url = HTTP.url(u), let d = try? await HTTP.dict(url, timeout: 4),
+              let data = d["data"] as? [[String: Any]] else { return [] }
+
+        return data.compactMap { r -> Song? in
+            guard let sid = r["id"] as? Int else { return nil }
+            let albumObj = r["album"] as? [String: Any]
+            return Song(uid: "deezer:" + String(sid),
+                        title: (r["title"] as? String) ?? "Unknown",
+                        artist: ((r["artist"] as? [String: Any])?["name"] as? String) ?? "",
+                        album: (albumObj?["title"] as? String) ?? "",
+                        artwork: (albumObj?["cover_medium"] as? String).flatMap { HTTP.url($0) },
+                        streamURL: (r["preview"] as? String).flatMap { HTTP.url($0) },
+                        duration: (r["duration"] as? NSNumber)?.doubleValue ?? 0,
+                        provider: id,
+                        previewOnly: true)
+        }
+    }
+}
+
+// MARK: - Jamendo（完整曲目，需 client_id）
 struct JamendoProvider: MusicProvider {
     let id = "jamendo"
-    let displayName = "Jamendo 独立音乐"
+    let displayName = "Jamendo"
     let supportsFullTrack = true
+    var timeout: Double { 4.0 }
 
     func search(_ keyword: String) async -> [Song] {
         let cid = SourceConfig.shared.jamendoClientID
         guard !cid.isEmpty else { return [] }
         let u = "https://api.jamendo.com/v3.0/tracks/?client_id=" + cid
-            + "&format=json&limit=30&audioformat=mp32&namesearch=" + HTTP.enc(keyword)
-        guard let url = HTTP.url(u), let d = try? await HTTP.dict(url),
+            + "&format=json&limit=20&audioformat=mp32&namesearch=" + HTTP.enc(keyword)
+        guard let url = HTTP.url(u), let d = try? await HTTP.dict(url, timeout: 5),
               let rows = d["results"] as? [[String: Any]] else { return [] }
 
         return rows.compactMap { r -> Song? in
-            guard let tid = r["id"] as? String ?? (r["id"] as? Int).map({ String($0) }) else { return nil }
-            let audio = r["audio"] as? String
+            let rawId = r["id"] as? NSNumber
+            guard let tid = (r["id"] as? String) ?? rawId.map({ String($0.intValue) }) else { return nil }
             return Song(uid: "jamendo:" + tid,
                         title: (r["name"] as? String) ?? "Unknown",
                         artist: (r["artist_name"] as? String) ?? "",
                         album: (r["album_name"] as? String) ?? "",
                         artwork: (r["image"] as? String).flatMap { HTTP.url($0) },
-                        streamURL: audio.flatMap { HTTP.url($0) },
-                        duration: (r["duration"] as? Int).map(Double.init) ?? 0,
+                        streamURL: (r["audio"] as? String).flatMap { HTTP.url($0) },
+                        duration: (r["duration"] as? NSNumber)?.doubleValue ?? 0,
                         provider: id)
         }
     }
 }
 
-// MARK: - 5. Internet Archive / Live Music Archive（公版与现场录音，完整音源）
+// MARK: - Archive.org（完整曲目，并发取元数据）
 struct ArchiveProvider: MusicProvider {
     let id = "archive"
-    let displayName = "Archive.org 全曲"
+    let displayName = "Archive.org"
     let supportsFullTrack = true
+    var timeout: Double { 5.0 }
 
     func search(_ keyword: String) async -> [Song] {
-        let q = "https://archive.org/advancedsearch.php?q=" + HTTP.enc("(collection:etree OR mediatype:audio) AND " + keyword)
-            + "&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&fl%5B%5D=year&rows=12&page=1&output=json"
-        guard let url = HTTP.url(q), let d = try? await HTTP.dict(url),
+        let q = "https://archive.org/advancedsearch.php?q=" + HTTP.enc("(collection:etree OR collection:audio_music) AND " + keyword)
+            + "&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&rows=6&page=1&output=json"
+        guard let url = HTTP.url(q), let d = try? await HTTP.dict(url, timeout: 5),
               let resp = d["response"] as? [String: Any],
               let docs = resp["docs"] as? [[String: Any]] else { return [] }
 
         var songs: [Song] = []
-        for doc in docs.prefix(6) {
-            guard let ident = doc["identifier"] as? String else { continue }
-            let title = (doc["title"] as? String) ?? ident
-            let artist = (doc["creator"] as? String) ?? "Archive"
-            let m = "https://archive.org/metadata/" + ident
-            guard let mu = HTTP.url(m), let meta = try? await HTTP.dict(mu),
-                  let files = meta["files"] as? [[String: Any]] else { continue }
-            let mp3 = files.first {
-                let fmt = ($0["format"] as? String) ?? ""
-                let nm = ($0["name"] as? String) ?? ""
-                return fmt.contains("MP3") && nm.hasSuffix(".mp3")
+        await withTaskGroup(of: Song?.self) { group in
+            for doc in docs.prefix(4) {
+                group.addTask { await ArchiveProvider.track(doc) }
             }
-            guard let name = mp3?["name"] as? String else { continue }
-            let src = "https://archive.org/download/" + ident + "/" + HTTP.enc(name)
-            songs.append(Song(uid: "archive:" + ident + ":" + name,
-                              title: title, artist: artist, album: "Archive.org",
-                              streamURL: HTTP.url(src),
-                              duration: Double(mp3?["length"] as? String ?? "") ?? 0,
-                              provider: id))
-            if songs.count >= 12 { break }
+            for await s in group {
+                if let s { songs.append(s) }
+            }
         }
         return songs
     }
+
+    static func track(_ doc: [String: Any]) async -> Song? {
+        guard let ident = doc["identifier"] as? String else { return nil }
+        guard let mu = HTTP.url("https://archive.org/metadata/" + ident),
+              let meta = try? await HTTP.dict(mu, timeout: 5),
+              let files = meta["files"] as? [[String: Any]] else { return nil }
+        let mp3 = files.first { f in
+            let fmt = (f["format"] as? String) ?? ""
+            let nm = (f["name"] as? String) ?? ""
+            return fmt.contains("MP3") && nm.hasSuffix(".mp3")
+        }
+        guard let name = mp3?["name"] as? String else { return nil }
+        let title = (doc["title"] as? String) ?? ident
+        let src = "https://archive.org/download/" + ident + "/" + HTTP.enc(name)
+        return Song(uid: "archive:" + ident + ":" + name,
+                    title: title,
+                    artist: (doc["creator"] as? String) ?? "Archive.org",
+                    album: "Archive.org",
+                    streamURL: HTTP.url(src),
+                    duration: Double((mp3?["length"] as? String) ?? "") ?? 0,
+                    provider: "archive")
+    }
 }
 
-// MARK: - 6. 自建/第三方聚合源（用户可配，兼容 Meting / Subsonic / Navidrome）
+// MARK: - 自定义聚合源（Meting / Navidrome / Subsonic）
 struct CustomProvider: MusicProvider {
     let id = "custom"
-    let displayName = "自定义聚合源"
+    let displayName = "自定义源"
     let supportsFullTrack = true
+    var timeout: Double { 5.0 }
 
     func search(_ keyword: String) async -> [Song] {
         let cfg = SourceConfig.shared
         guard cfg.customEnabled, !cfg.customBase.isEmpty,
               let url = HTTP.url(cfg.customBase + cfg.customSearchPath + HTTP.enc(keyword)) else { return [] }
-        guard let root = try? await HTTP.object(url, headers: cfg.customHeaders) else { return [] }
-        guard let arr = CustomProvider.pickArray(root, path: cfg.customRootPath) else { return [] }
+        guard let root = try? await HTTP.object(url, headers: cfg.customHeaders, timeout: 6),
+              let arr = CustomProvider.pickArray(root, path: cfg.customRootPath) else { return [] }
 
         return arr.compactMap { r -> Song? in
             let title = (r[cfg.kTitle] as? String) ?? ""
@@ -190,16 +235,16 @@ struct CustomProvider: MusicProvider {
             var stream = (r[cfg.kURL] as? String) ?? ""
             if stream.hasPrefix("/") { stream = cfg.customBase + stream }
             guard !title.isEmpty else { return nil }
+            let cover = (r[cfg.kCover] as? String) ?? ""
             return Song(uid: "custom:" + title + artist,
                         title: title, artist: artist,
                         album: (r[cfg.kAlbum] as? String) ?? "",
-                        artwork: ((r[cfg.kCover] as? String) ?? "").isEmpty ? nil : HTTP.url(r[cfg.kCover] as? String ?? ""),
+                        artwork: cover.isEmpty ? nil : HTTP.url(cover),
                         streamURL: stream.isEmpty ? nil : HTTP.url(stream),
                         provider: id)
         }
     }
 
-    /// 兼容 Meting(顶层数组) 与 Navidrome/Subsonic(嵌套对象) 两种返回体
     static func pickArray(_ root: Any, path: String) -> [[String: Any]]? {
         if let arr = root as? [[String: Any]] { return arr }
         let keys = path.split(separator: ".").map(String.init).filter { !$0.isEmpty }

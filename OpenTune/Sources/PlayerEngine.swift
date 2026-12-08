@@ -10,6 +10,8 @@ final class PlayerEngine: ObservableObject {
     @Published var queue: [Song] = []
     @Published var index: Int = 0
     @Published var isPlaying = false
+    @Published var isLoading = false
+    @Published var error: String?
     @Published var progress: Double = 0
     @Published var duration: Double = 0
     @Published var repeatAll = true
@@ -18,13 +20,24 @@ final class PlayerEngine: ObservableObject {
     private let player = AVPlayer()
     private var timeObserver: Any?
     private var endObs: NSObjectProtocol?
+    private var statusObs: NSKeyValueObservation?
+    private var controlObs: NSKeyValueObservation?
+    private var loadGuard: Task<Void, Never>?
 
     init() {
+        player.automaticallyWaitsToMinimizeStalling = false
+        player.actionAtItemEnd = .pause
         addPeriodicObserver()
         endObs = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.next(auto: true) }
+        }
+        controlObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if p.timeControlStatus == .playing { self.isLoading = false }
+            }
         }
         RemoteCommands.provider = self
     }
@@ -44,47 +57,100 @@ final class PlayerEngine: ObservableObject {
         }
     }
 
-    // MARK: 播放控制
+    // MARK: 播放
     func play(_ song: Song, in list: [Song]? = nil) async {
-        let stream = await SearchEngine.shared.resolve(song)
-        guard let stream else { return }
         if let list, !list.isEmpty {
             queue = list
             index = list.firstIndex(of: song) ?? 0
-        } else if queue.isEmpty {
-            queue = [song]; index = 0
+        } else if queue.isEmpty || !queue.contains(where: { $0.uid == song.uid }) {
+            queue = [song]
+            index = 0
         }
+
+        current = song
+        error = nil
+        isLoading = true
+        isPlaying = true
+
+        loadGuard?.cancel()
+        loadGuard = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12 * 1_000_000_000)
+            guard let self, self.isLoading else { return }
+            self.isLoading = false
+            if self.error == nil { self.error = "音源响应超时，换一首或稍后重试" }
+        }
+
+        guard let url = await SearchEngine.shared.resolve(song) else {
+            isLoading = false
+            error = song.previewOnly ? "该曲目只有试听片段，未找到完整音源" : "未找到可播放地址"
+            return
+        }
+        start(url: url, song: song)
+        warmNext()
+    }
+
+    private func start(url: URL, song: Song) {
         var headers: [String: String] = [:]
         if !song.headers.isEmpty { headers = song.headers }
-        let asset = AVURLAsset(url: stream, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 4
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
+
+        statusObs = item.observe(\.status, options: [.new, .initial]) { [weak self] it, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                switch it.status {
+                case .readyToPlay:
+                    self.isLoading = false
+                    if self.error != nil { self.error = nil }
+                case .failed:
+                    self.isLoading = false
+                    self.error = it.error?.localizedDescription ?? "无法加载该音源"
+                default:
+                    break
+                }
+            }
+        }
+
         player.replaceCurrentItem(with: item)
-        current = song
-        isPlaying = true
         player.play()
         AudioSession.activate()
         updateNowPlayingInfo()
     }
 
-    func toggle() {
-        if isPlaying { pause() } else { resume() }
+    private func warmNext() {
+        guard queue.count > 1 else { return }
+        let nextIdx = (index + 1) % queue.count
+        SearchEngine.shared.prefetch(queue[nextIdx])
     }
 
+    func toggle() { isPlaying ? pause() : resume() }
+
     func pause() {
-        player.pause(); isPlaying = false
+        player.pause()
+        isPlaying = false
         MPNowPlayingInfoCenter.default().playbackState = .paused
     }
 
     func resume() {
-        player.play(); isPlaying = true
-        MPNowPlayingInfoCenter.default().playbackState = .playing
+        if player.currentItem == nil, let s = current {
+            Task { await play(s) }
+            return
+        }
+        player.play()
+        isPlaying = true
+        AudioSession.activate()
+        updateNowPlayingInfo()
     }
 
     func next(auto: Bool = false) {
         guard !queue.isEmpty else { return }
         var target = index + 1
         if shuffle, queue.count > 1 {
-            repeat { target = Int.random(in: 0..<queue.count) } while target == index
+            var guardCount = 0
+            repeat { target = Int.random(in: 0..<queue.count); guardCount += 1 } while target == index && guardCount < 8
         }
         if target >= queue.count {
             if repeatAll || auto { target = 0 } else { pause(); return }
@@ -105,9 +171,6 @@ final class PlayerEngine: ObservableObject {
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
     }
 
-    var currentIndexInQueue: Int? { queue.isEmpty ? nil : index }
-
-    // MARK: 锁屏 / 控制中心
     private func updateNowPlayingInfo() {
         guard let s = current else { return }
         var info: [String: Any] = [
@@ -122,7 +185,6 @@ final class PlayerEngine: ObservableObject {
     }
 }
 
-// MARK: - 远程控制（耳机线控 / 锁屏 / CarPlay）
 @MainActor
 enum RemoteCommands {
     static var provider: PlayerEngine?

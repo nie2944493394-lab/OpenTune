@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RootView: View {
     @EnvironmentObject var player: PlayerEngine
+    @EnvironmentObject var lib: LibraryStore
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -18,9 +19,7 @@ struct RootView: View {
             .accentColor(.pink)
 
             if player.current != nil {
-                MiniPlayer()
-                    .padding(.bottom, 49)
-                    .transition(.move(edge: .bottom))
+                MiniPlayer().padding(.bottom, 49)
             }
         }
     }
@@ -33,31 +32,35 @@ struct MiniPlayer: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            ArtworkView(url: player.current?.artwork, size: 42, radius: 8)
+            CachedArtwork(url: player.current?.artwork, size: 42, radius: 8)
             VStack(alignment: .leading, spacing: 2) {
                 Text(player.current?.title ?? "")
                     .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
-                Text(player.current?.artist ?? "")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    if player.isLoading {
+                        ProgressView().scaleEffect(0.5).frame(width: 10, height: 10)
+                        Text("加载中…").font(.system(size: 11)).foregroundColor(.secondary)
+                    } else {
+                        Text(player.error ?? player.current?.artist ?? "")
+                            .font(.system(size: 11))
+                            .foregroundColor(player.error == nil ? .secondary : .orange)
+                            .lineLimit(1)
+                    }
+                }
             }
             Spacer()
-            Button {
-                player.toggle()
-            } label: {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 20))
-                    .foregroundColor(.primary)
+            Button { player.toggle() } label: {
+                if player.isLoading {
+                    ProgressView()
+                } else {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 20))
+                }
             }
             .buttonStyle(.plain)
-            Button {
-                player.next()
-            } label: {
-                Image(systemName: "forward.fill")
-                    .font(.system(size: 17))
-                    .foregroundColor(.primary)
+            Button { player.next() } label: {
+                Image(systemName: "forward.fill").font(.system(size: 17))
             }
             .buttonStyle(.plain)
         }
@@ -87,26 +90,5 @@ struct ArtworkView: View {
     let url: URL?
     var size: CGFloat = 56
     var radius: CGFloat = 10
-
-    var body: some View {
-        Group {
-            if let url {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let img): img.resizable().scaledToFill()
-                    default:
-                        LinearGradient(colors: [.pink.opacity(0.5), .purple.opacity(0.4)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing)
-                            .overlay(Image(systemName: "music.note").foregroundColor(.white.opacity(0.7)))
-                    }
-                }
-            } else {
-                LinearGradient(colors: [.pink.opacity(0.5), .purple.opacity(0.4)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .overlay(Image(systemName: "music.note").foregroundColor(.white.opacity(0.7)))
-            }
-        }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-    }
+    var body: some View { CachedArtwork(url: url, size: size, radius: radius) }
 }

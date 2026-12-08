@@ -1,7 +1,6 @@
 import Foundation
 import SwiftUI
 
-// MARK: - 源配置
 final class SourceConfig: ObservableObject {
     static let shared = SourceConfig()
 
@@ -9,25 +8,33 @@ final class SourceConfig: ObservableObject {
     @Published var jamendoClientID: String
     @Published var includePreview: Bool
 
+    @Published var useAudius: Bool
+    @Published var useArchive: Bool
+    @Published var useApple: Bool
+    @Published var useDeezer: Bool
+
     @Published var customEnabled: Bool
     @Published var customBase: String
     @Published var customSearchPath: String
     @Published var customRootPath: String
 
-    // 自定义源字段映射（兼容各类聚合接口字段名）
     @Published var kTitle = "name"
     @Published var kArtist = "artist"
     @Published var kAlbum = "album"
     @Published var kURL = "url"
     @Published var kCover = "pic"
 
-    private let k = "opentune.cfg.v1"
+    private let k = "opentune.cfg.v2"
 
     private init() {
         let d = UserDefaults.standard.dictionary(forKey: k) ?? [:]
         storefront = d["storefront"] as? String ?? "cn"
         jamendoClientID = d["jamendo"] as? String ?? ""
         includePreview = d["preview"] as? Bool ?? false
+        useAudius = d["useAudius"] as? Bool ?? true
+        useArchive = d["useArchive"] as? Bool ?? true
+        useApple = d["useApple"] as? Bool ?? true
+        useDeezer = d["useDeezer"] as? Bool ?? false
         customEnabled = d["cEnabled"] as? Bool ?? false
         customBase = d["cBase"] as? String ?? ""
         customSearchPath = d["cPath"] as? String ?? "/search?keyword="
@@ -39,6 +46,10 @@ final class SourceConfig: ObservableObject {
             "storefront": storefront,
             "jamendo": jamendoClientID,
             "preview": includePreview,
+            "useAudius": useAudius,
+            "useArchive": useArchive,
+            "useApple": useApple,
+            "useDeezer": useDeezer,
             "cEnabled": customEnabled,
             "cBase": customBase,
             "cPath": customSearchPath,
@@ -49,7 +60,6 @@ final class SourceConfig: ObservableObject {
     var customHeaders: [String: String] { [:] }
 }
 
-// MARK: - 曲库 / 收藏 / 历史
 final class LibraryStore: ObservableObject {
     static let shared = LibraryStore()
 
@@ -72,9 +82,9 @@ final class LibraryStore: ObservableObject {
     func isFavorite(_ s: Song) -> Bool { favorites.contains(s) }
 
     func record(_ s: Song) {
-        history.removeAll { $0 == s }
+        history.removeAll { $0.uid == s.uid }
         history.insert(s, at: 0)
-        if history.count > 200 { history.removeLast(history.count - 200) }
+        if history.count > 100 { history.removeLast(history.count - 100) }
         persist()
     }
 
@@ -85,7 +95,7 @@ final class LibraryStore: ObservableObject {
 
     func add(_ s: Song, to pid: String) {
         guard let i = playlists.firstIndex(where: { $0.id == pid }) else { return }
-        if !playlists[i].songs.contains(s) { playlists[i].songs.append(s) }
+        if !playlists[i].songs.contains(where: { $0.uid == s.uid }) { playlists[i].songs.append(s) }
         persist()
     }
 
