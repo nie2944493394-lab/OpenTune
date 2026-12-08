@@ -1,7 +1,0 @@
-name: Probe
-on: [workflow_dispatch, push]
-jobs:
-  hi:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "hello from probe"; uname -a

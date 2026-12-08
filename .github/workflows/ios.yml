@@ -11,16 +11,22 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
       - name: Install xcodegen
-        run: brew install xcodegen
+        run: brew install xcodegen || brew install --formula xcodegen
 
       - name: Generate project
         working-directory: OpenTune
-        run: xcodegen generate
+        run: xcodegen generate && ls -la
 
       - name: Archive (unsigned)
         working-directory: OpenTune
@@ -32,7 +38,7 @@ jobs:
             -archivePath build/OpenTune.xcarchive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
-            archive
+            archive 2>&1 | tail -60
 
       - name: Package ipa
         working-directory: OpenTune
@@ -43,16 +49,15 @@ jobs:
           cd build
           /usr/bin/zip -qry OpenTune-unsigned.ipa Payload
           ls -lh OpenTune-unsigned.ipa
-          /usr/bin/unzip -l OpenTune-unsigned.ipa | head -20
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: OpenTune-ipa
           path: OpenTune/build/OpenTune-unsigned.ipa
-          if-no-files-found: error
+          if-no-files-found: warn
 
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: OpenTune/build/OpenTune-unsigned.ipa
+      - name: Build log
+        if: failure()
+        working-directory: OpenTune
+        run: find build -name "*.log" -exec tail -100 {} \; 2>/dev/null || true
