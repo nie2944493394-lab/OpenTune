@@ -25,7 +25,7 @@ final class PlayerEngine: ObservableObject {
     private var loadGuard: Task<Void, Never>?
 
     init() {
-        player.automaticallyWaitsToMinimizeStalling = false
+        player.automaticallyWaitsToMinimizeStalling = true
         player.actionAtItemEnd = .pause
         addPeriodicObserver()
         endObs = NotificationCenter.default.addObserver(
@@ -74,10 +74,14 @@ final class PlayerEngine: ObservableObject {
 
         loadGuard?.cancel()
         loadGuard = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 12 * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: 9 * 1_000_000_000)
             guard let self, self.isLoading else { return }
             self.isLoading = false
-            if self.error == nil { self.error = "音源响应超时，换一首或稍后重试" }
+            if self.error == nil { self.error = "音源 9 秒未响应，已跳过" }
+            // 自动换下一首，避免卡死在坏链上
+            if !self.queue.isEmpty && self.queue.count > 1 {
+                self.next(auto: true)
+            }
         }
 
         guard let url = await SearchEngine.shared.resolve(song) else {
@@ -95,7 +99,7 @@ final class PlayerEngine: ObservableObject {
         let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 4
+        item.preferredForwardBufferDuration = 3
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
 
         statusObs = item.observe(\.status, options: [.new, .initial]) { [weak self] it, _ in
