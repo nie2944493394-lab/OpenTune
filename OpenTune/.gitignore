@@ -1,0 +1,6 @@
+build/
+*.xcarchive
+*.ipa
+DerivedData/
+OpenTune.xcodeproj/
+.DS_Store

@@ -1,0 +1,44 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate project
+        working-directory: OpenTune
+        run: xcodegen generate
+
+      - name: Archive (unsigned)
+        working-directory: OpenTune
+        run: |
+          set -o pipefail
+          xcodebuild -project OpenTune.xcodeproj -scheme OpenTune \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/OpenTune.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+            archive
+
+      - name: Package ipa
+        working-directory: OpenTune
+        run: |
+          mkdir -p build/Payload
+          cp -R build/OpenTune.xcarchive/Products/Applications/OpenTune.app build/Payload/
+          cd build && zip -qry OpenTune-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenTune-unsigned-ipa
+          path: OpenTune/build/OpenTune-unsigned.ipa
+          if-no-files-found: error
