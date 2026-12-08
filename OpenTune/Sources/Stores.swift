@@ -32,7 +32,7 @@ final class SourceConfig: ObservableObject {
         jamendoClientID = d["jamendo"] as? String ?? ""
         includePreview = d["preview"] as? Bool ?? false
         useAudius = d["useAudius"] as? Bool ?? true
-        useArchive = d["useArchive"] as? Bool ?? true
+        useArchive = d["useArchive"] as? Bool ?? false
         useApple = d["useApple"] as? Bool ?? true
         useDeezer = d["useDeezer"] as? Bool ?? false
         customEnabled = d["cEnabled"] as? Bool ?? false
