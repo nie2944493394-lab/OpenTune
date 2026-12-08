@@ -123,7 +123,10 @@ final class PlayerEngine: ObservableObject {
     private func warmNext() {
         guard queue.count > 1 else { return }
         let nextIdx = (index + 1) % queue.count
-        SearchEngine.shared.prefetch(queue[nextIdx])
+        let upcoming = queue[nextIdx]
+        Task.detached(priority: .utility) {
+            await SearchEngine.shared.prefetch(upcoming)
+        }
     }
 
     func toggle() { isPlaying ? pause() : resume() }
